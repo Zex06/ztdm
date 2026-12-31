@@ -1,0 +1,148 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish"
+        required: false
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "asset=ztdm-${TAG}-release.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Configure release signing
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ZEX_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ZEX_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ZEX_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ZEX_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ZEX_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "ZEX_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "ZEX_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ZEX_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            echo "mode=repository-secret" >> "$GITHUB_OUTPUT"
+          else
+            TEMP_PASS=$(openssl rand -hex 24)
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/ci-release.jks" \
+              -alias zex_ci_release \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$TEMP_PASS" -keypass "$TEMP_PASS" \
+              -dname "CN=ZTDM CI, OU=Release, O=ZEX, C=ID" >/dev/null 2>&1
+            echo "ZEX_KEYSTORE_PATH=$RUNNER_TEMP/ci-release.jks" >> "$GITHUB_ENV"
+            echo "ZEX_KEYSTORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "ZEX_KEY_ALIAS=zex_ci_release" >> "$GITHUB_ENV"
+            echo "ZEX_KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "mode=ephemeral-ci" >> "$GITHUB_OUTPUT"
+            echo "::warning::Repository signing secrets are not set. Using an ephemeral CI keystore so the APK is installable; add ZEX_KEYSTORE_* secrets for consistent upgrade signing."
+          fi
+
+      - name: Test, lint, and build release APK
+        shell: bash
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
+
+      - name: Verify APK signature and checksum
+        id: verify
+        shell: bash
+        run: |
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          ASSET="${{ steps.meta.outputs.asset }}"
+          cp "$APK_SRC" "$ASSET"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose "$ASSET"
+          SHA=$(sha256sum "$ASSET" | awk '{print $1}')
+          SIZE=$(stat -c "%s" "$ASSET")
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "Built $ASSET ($SIZE bytes, SHA-256: $SHA)"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.asset }}
+          path: ${{ steps.meta.outputs.asset }}
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+          SHA: ${{ steps.verify.outputs.sha256 }}
+          SIZE: ${{ steps.verify.outputs.size }}
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          SIGN_NOTE="Signed with repository release keystore."
+          if [ "$SIGN_MODE" = "ephemeral-ci" ]; then
+            SIGN_NOTE="Signed with an ephemeral CI keystore (configure ZEX_KEYSTORE_* secrets for consistent in-place upgrades across releases)."
+          fi
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          ## ZTDM ${TAG}
+
+          Standalone native Android download manager (\`com.zex.ztdm\`) built with Kotlin, Jetpack Compose, Material 3, and a custom multi-connection HTTP Range engine.
+
+          ### Features
+          - Multi-connection segmented HTTP downloads with automatic fallback to single-connection streaming
+          - Live server capability probe (\`HEAD\` with ranged \`GET\` verification) showing real file size, HTTP status, and resume support
+          - Temporary per-segment part files merged safely after byte-count validation, plus optional SHA-256 checksum verification
+          - Real smoothed byte-rate speed and ETA calculation based strictly on transferred bytes
+          - Persistent WAL-mode SQLite queue that recovers interrupted transfers into Paused state across restarts
+          - Duplicate URL detection, numbered filename deduplication, priority scheduling, concurrent download limits, auto-retry, and Wi-Fi-only mode
+          - Status views (All, Downloading, Queued, Completed, Failed), category filters, search, and per-segment progress view
+          - Foreground \`dataSync\` notification service with Pause all action, plus \`FileProvider\` open and share actions
+          - Explicit Intent integration (\`com.zex.ztdm.action.ENQUEUE_DOWNLOAD\`) and \`ACTION_SEND\` plain-text URL sharing
+          - Light, dark, and system themes
+
+          ### Release APK
+          - File: \`${ASSET}\`
+          - Size: ${SIZE} bytes
+          - SHA-256: \`${SHA}\`
+          - Signing: ${SIGN_NOTE}
+          - Compatibility: Android 10 (API 29) to Android 15 (API 35), universal ABI (\`arm64-v8a\`, \`armeabi-v7a\`, \`x86\`, \`x86_64\`)
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+            gh release edit "$TAG" --title "ZTDM ${TAG}" --notes-file "$RUNNER_TEMP/release-notes.md" --draft=false
+          else
+            gh release create "$TAG" "$ASSET" --title "ZTDM ${TAG}" --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
